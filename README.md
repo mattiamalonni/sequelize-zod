@@ -1,184 +1,167 @@
 # sequelize-zod
 
-Type-safe validation for Sequelize model attributes, powered by [Zod](https://zod.dev/).
+[![npm](https://img.shields.io/npm/v/sequelize-zod)](https://www.npmjs.com/package/sequelize-zod)
+[![CI](https://github.com/mattiamalonni/sequelize-zod/actions/workflows/ci.yml/badge.svg)](https://github.com/mattiamalonni/sequelize-zod/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/npm/l/sequelize-zod)](LICENSE)
 
-`sequelize-zod` connects Zod schemas to Sequelize's validation lifecycle. Define a schema alongside an attribute, and the schema is checked automatically before Sequelize validates or persists the instance.
+Validates and transforms the attributes of your [Sequelize](https://sequelize.org) models with [Zod](https://zod.dev), whichever way you save them, and infers their types.
 
-## Requirements
+```ts
+import { DataTypes, Sequelize } from 'sequelize';
+import { defineModel } from 'sequelize-zod';
+import { z } from 'zod';
 
-- Node.js 24 or newer
-- Sequelize 6
-- Zod 4
-- TypeScript 5 or newer for TypeScript projects
+const sequelize = new Sequelize('sqlite::memory:');
 
-Sequelize and Zod are peer dependencies. Install them with the package:
+const User = defineModel(sequelize, 'User', {
+  email: { type: DataTypes.STRING, unique: true, schema: z.email().toLowerCase() },
+  role: { type: DataTypes.STRING, schema: z.enum(['admin', 'guest']).default('guest') },
+});
 
-```bash
+const user = await User.create({ email: 'ADA@example.com' });
+user.email; // 'ada@example.com', a string
+user.role; // 'guest', 'admin' | 'guest'
+
+await User.create({ email: 'ada' }); // ValidationError: User.email: Invalid email address
+```
+
+## Installation
+
+```sh
 npm install sequelize-zod sequelize zod
 ```
 
-## Quick start
+It needs Sequelize 6, Zod 4 and Node.js 18 or later. It works with both `import` and `require`.
+
+## With your own models
+
+`defineModel` is optional. Call `sequelizeZod` once, before defining the models, and add a `schema` to the attributes of `sequelize.define` or `Model.init`:
 
 ```ts
-import { DataTypes, Sequelize } from "sequelize";
-import { sequelizeZod } from "sequelize-zod";
-import { z } from "zod";
+import { sequelizeZod } from 'sequelize-zod';
 
-const sequelize = new Sequelize("sqlite::memory:");
-
-// Register the hook before defining models.
 sequelizeZod(sequelize);
 
-const User = sequelize.define("User", {
-  username: {
-    type: DataTypes.STRING,
-    allowNull: false,
-    schema: z.string().trim().min(3).max(30),
-  },
-  email: {
-    type: DataTypes.STRING,
-    allowNull: false,
-    schema: z.string().trim().email(),
-  },
-});
+class User extends Model<InferAttributes<User>, InferCreationAttributes<User>> {
+  declare email: string;
+}
 
-await sequelize.sync();
-
-const user = await User.create({
-  username: "  mattia  ",
-  email: "mattia@example.com",
-});
-
-user.get("username"); // "mattia"
+User.init({ email: { type: DataTypes.STRING, schema: z.email() } }, { sequelize });
 ```
 
-The package augments Sequelize's `ModelAttributeColumnOptions` type, so `schema` is accepted and checked directly inside `sequelize.define`.
+## What is validated
 
-## CommonJS
+| Method                                    | Validated attributes |
+| ----------------------------------------- | -------------------- |
+| `create`, `findOrCreate`                  | All                  |
+| `save` and `update` of an instance        | The changed ones     |
+| `bulkCreate`                              | All                  |
+| `Model.update`, `upsert`                  | The given ones       |
+| `validate`                                | All                  |
+| Anything with `hooks: false`, and raw SQL | None                 |
 
-The package also ships a CommonJS build:
+- `fields`, `skip` and `validate: false` work as for the validators of Sequelize. `bulkCreate` does not need `validate: true`: use `hooks: false` to skip the schemas.
+- The attributes change only if all of them are valid.
+- Schemas can be asynchronous.
+- Expressions such as `sequelize.literal('count + 1')` are not validated.
+- The other validators of Sequelize run after the schemas, on their results.
 
-```js
-const { DataTypes, Sequelize } = require("sequelize");
-const { sequelizeZod } = require("sequelize-zod");
-const { z } = require("zod");
+A schema receives the value that is in the instance. Sequelize has already converted a string to a date for `DataTypes.DATE`, so use `z.date()`.
 
-const sequelize = new Sequelize("sqlite::memory:");
-sequelizeZod(sequelize);
+A transform does not run again on its own result, for example when you save an instance twice. The exception are objects, such as the ones of `DataTypes.JSON` and dates, which can change in place: their transforms must accept their own results.
 
-const User = sequelize.define("User", {
-  email: {
-    type: DataTypes.STRING,
-    schema: z.string().email(),
-  },
-});
-```
-
-## How validation works
-
-The plugin registers one `beforeValidate` hook on the Sequelize instance passed to `sequelizeZod`.
-
-- On create, every attribute with a `schema` is parsed, including omitted attributes with Zod defaults.
-- On update, only changed attributes are parsed.
-- Calling `instance.validate()` without a field filter parses every attribute with a `schema`.
-- A successful parse writes the parsed value back to the instance. This includes Zod transforms and defaults.
-- All schemas are evaluated before any parsed value is written, so a failed validation cannot partially apply transforms.
-- Every Zod issue becomes a Sequelize `ValidationErrorItem`.
-- Attributes without a `schema` continue through Sequelize's regular validation.
-- Schemas may use synchronous or asynchronous Zod refinements and transforms.
-- For `bulkCreate`, pass both `validate: true` and `individualHooks: true` to run schemas for each row. Sequelize reports failures as an `AggregateError`.
-- Database errors that happen after validation are propagated by Sequelize. The hook does not roll back transformed values on an in-memory instance after a failed SQL write.
-
-Register the hook before creating or updating models. Registration is idempotent for each Sequelize instance.
-
-## Handling validation errors
-
-Zod failures are exposed as Sequelize's standard `ValidationError`, so existing Sequelize error handling continues to work:
+## Rules about several attributes
 
 ```ts
-import { ValidationError } from "sequelize";
+const Event = defineModel(
+  sequelize,
+  'Event',
+  {
+    start: { type: DataTypes.DATE, schema: z.date() },
+    end: { type: DataTypes.DATE, schema: z.date().nullish() },
+  },
+  {
+    modelSchema: z
+      .object({ start: z.date(), end: z.date().nullish() })
+      .refine(({ start, end }) => !end || start < end, {
+        path: ['end'],
+        error: 'It must follow the start',
+      }),
+  },
+);
+```
+
+`modelSchema` runs after the schemas of the attributes, when one of its attributes is saved. It checks the values without changing them.
+
+It does not run when some of the values are unknown: in `Model.update`, and if an `upsert` or the query of the instance did not include all of its attributes.
+
+## Validating requests
+
+`getSchema` creates an object schema from a model, so you do not have to write the same rules twice:
+
+```ts
+import { getSchema } from 'sequelize-zod';
+
+const signUp = getSchema(User).pick({ email: true });
+
+signUp.parse({ email: 'ada@example.com', role: 'admin' }); // { email: 'ada@example.com' }
+```
+
+It works with any library that accepts Zod, such as [express-zod-validations](https://github.com/mattiamalonni/express-zod-validations).
+
+## Errors
+
+They are the ones of Sequelize, so your code that handles them does not change. `bulkCreate` throws an `AggregateError` with one error for each wrong record.
+
+```ts
+import { ValidationError } from 'sequelize';
 
 try {
-  await User.create({
-    username: "x",
-    email: "not-an-email",
-  });
+  await User.create({ email: 'ada' });
 } catch (error) {
   if (error instanceof ValidationError) {
-    for (const item of error.errors) {
-      console.log(item.path, item.message);
+    for (const { path, message, value, validatorName } of error.errors) {
+      // 'email', 'User.email: Invalid email address', 'ada', 'invalid_format'
     }
   }
 }
 ```
 
-Nested Zod paths are appended to the attribute name. For example, an issue at `profile.name` is exposed with the path `profile.name`.
+`path` includes the keys inside an object, such as `address.city`. `validatorKey` is always `zod`, and `validatorName` is the code of the issue. `value` is what was given, so do not send it to a log if it can be secret.
 
-## API
+## Types
 
-### `sequelizeZod(sequelize): void`
+With `defineModel`:
 
-Registers Zod validation on a Sequelize instance.
+- The instance has the types that the schemas return, and `create` accepts the ones that they receive.
+- Attributes with `defaultValue` or `autoIncrement`, and the ones whose schema accepts `undefined`, are optional in `create`.
+- `id`, `createdAt` and `updatedAt` are there, unless you define a primary key or set `timestamps: false`.
+- Attributes without a schema are `unknown`.
 
-```ts
-import { sequelizeZod } from "sequelize-zod";
+`InferZodAttributes<typeof attributes>` and `InferZodCreationAttributes<typeof attributes>` return the same types without a model.
 
-sequelizeZod(sequelize);
-```
+## With sequelize-bcrypt
 
-The function throws a `TypeError` when no Sequelize instance is provided.
-
-### `SequelizeZodSchema`
-
-Type alias for the Zod schema accepted by an attribute's `schema` option.
-
-### `ZodAttributeOptions`
-
-Type helper combining Sequelize's `ModelAttributeColumnOptions` with the optional `schema` property.
-
-Zod itself is intentionally not re-exported. Import schemas from `zod`:
+[sequelize-bcrypt](https://github.com/mattiamalonni/sequelize-bcrypt) hashes the password after its schema has checked it:
 
 ```ts
-import { z } from "zod";
-```
-
-## Migration notes
-
-When replacing an existing Sequelize validation integration:
-
-1. Install `sequelize-zod`, `sequelize`, and `zod`.
-2. Register `sequelizeZod(sequelize)` before defining models.
-3. Import `z` directly from `zod` and place schemas in each attribute's `schema` option.
-4. Review optional, nullable, coercion, and default behavior when translating schemas between validation libraries.
-
-Zod strings are required by default. For example, an email field can be defined as:
-
-```ts
-schema: z.string().trim().email();
+const User = useBcrypt(
+  defineModel(sequelize, 'User', {
+    password: { type: DataTypes.STRING, schema: z.string().min(12).max(72) },
+  }),
+);
 ```
 
 ## Development
 
-```bash
+```sh
 npm install
-npm run check
-npm test
-npm run test:coverage
+npm run check # formatting, lint, types and tests
 npm run build
 ```
 
-`npm run check` runs the TypeScript compiler, ESLint, and the Prettier check. To apply formatting locally, run `npm run format`; use `npm run lint:fix` for ESLint's automatic fixes.
-
-`npm run test:coverage` runs the test suite with V8 coverage thresholds for statements, branches, functions, and lines.
-
-The test suite uses Sequelize with an in-memory SQLite database. CI verifies the minimum and latest supported Sequelize 6 and Zod 4 peer versions. The build produces ESM, CommonJS, and TypeScript declaration files in `dist/`.
-
-## Releases
-
-GitHub Actions runs type checking, tests, and the production build for pushes and pull requests. Creating a GitHub Release publishes the matching package version to npm after verification.
-
-Publishing uses npm Trusted Publishing through GitHub Actions OIDC. Configure the repository and the `publish.yml` workflow as a trusted publisher on npm before creating a release.
+Publishing a GitHub release whose tag is the version in `package.json` publishes the package to npm.
 
 ## License
 
-MIT © Mattia Malonni
+[MIT](LICENSE)
